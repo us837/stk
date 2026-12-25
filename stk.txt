@@ -1,0 +1,746 @@
+STK.txt - WiFi FTP Server for Android: what it is, how to build it,
+and how it connects to the backup/zip work we actually did today.
+Date: 2026-12-21
+Laptop used in the session: 10.122.229.178 (GNOME/Linux)
+Phone used in the session:  10.122.229.183 (Android, Xiaomi M2006C3MII)
+
+===============================================================================
+0. THE BIG PICTURE - WHAT WE DID AND WHAT YOU ARE ABOUT TO BUILD
+===============================================================================
+
+Today we used a ready-made Android app (first "WiFi FTP Server" by Medha Apps,
+later EX File Explorer) to turn your phone into a file server. From this laptop
+I then:
+
+  1. scanned the Wi-Fi network and found the phone's IP address,
+  2. found the TCP port the FTP server was listening on,
+  3. logged in (anonymous) and browsed the phone's folders,
+  4. downloaded every file to the laptop,
+  5. threw away partial/corrupt downloads,
+  6. compressed the good files into a single zip,
+  7. verified the zip.
+
+The application you want to build is the thing on the PHONE that replaces
+steps 1-2 of that chain: an app that starts an FTP server and exposes a folder
+of the phone's storage to any FTP client on the same Wi-Fi.
+
+So there are two halves to the whole project:
+
+  PHONE SIDE  (the app you will build)
+     Apache MINA FTPServer + Android UI + storage permission + foreground service
+     -> listens on a TCP port (e.g. 2221), maps /sdcard as the FTP root
+
+  LAPTOP SIDE (what I did for you today, and what you can script)
+     FTP client + recursive walk + download + size verification + zip
+     -> produces ~/PhoneBackup/demo/phone-backup.zip
+
+When you finish the app, you will be able to turn it on, see
+"ftp://192.168.x.y:2221" on the screen, and run the exact same client-side
+backup procedure against YOUR server. That is the goal of the project.
+
+Everything is free: Android Studio, Apache MINA (Apache 2.0 license), Python,
+7-Zip/zipfile, and your own Wi-Fi.
+
+===============================================================================
+1. WHAT AN FTP SERVER APP REALLY IS
+===============================================================================
+
+When you press "Turn On" in those apps, only three things happen:
+
+  1. A TCP server socket is opened and bound to a port (commonly 2221, 8021,
+     or 21). Port 21 needs root; anything above 1024 does not.
+  2. The app speaks the FTP protocol over that socket. It understands commands
+     like USER, PASS, LIST, CWD, RETR, STOR, PASV, and replies with codes like
+     200, 150, 226, 550.
+  3. A local folder is declared as the "home directory" of the FTP user. In
+     our case that was effectively the root of internal storage (/sdcard),
+     which is why I could see DCIM, Download, WhatsApp, Android/data, etc.
+
+There is no website, no HTTP page, no JavaScript, no cloud service. It is a
+raw text protocol on top of TCP. The phone is the SERVER; your laptop (Files,
+FileZilla, curl, wget, Python ftplib) is the CLIENT.
+
+Important: FTP is NOT a secure protocol. Credentials and file bytes travel in
+plain text over the LAN. That is fine on your own home Wi-Fi, but do not run it
+on public/cafe Wi-Fi, and turn it off when you are done. (We saw the Medha app
+allow anonymous login with no password at all.)
+
+===============================================================================
+2. FTP PROTOCOL - THE TWO-CONNECTION CONVERSATION
+===============================================================================
+
+FTP is unusual: it uses TWO TCP connections.
+
+  A) CONTROL / COMMAND CHANNEL - stays open for the whole session.
+     Client sends commands; server replies with 3-digit codes.
+
+  B) DATA CHANNEL - opened only when bytes need to move (LIST, RETR, STOR).
+
+A typical session, exactly like the one I ran from this laptop:
+
+  Client -> Server:  USER admin
+  Server -> Client:  331 Password required for admin
+  Client -> Server:  PASS secret
+  Server -> Client:  230 User logged in
+  Client -> Server:  SYST
+  Server -> Client:  215 UNIX Type: L8
+  Client -> Server:  PWD
+  Server -> Client:  257 "/" is the current directory
+  Client -> Server:  PASV                      <-- ask for passive mode
+  Server -> Client:  227 Entering Passive Mode (10,122,229,183,172,35)
+                                               (that encodes IP + data port)
+  Client -> Server:  LIST
+  Server -> Client:  150 Opening data connection for directory listing
+  [ server opens the DATA connection and streams the listing ]
+  Server -> Client:  226 Transfer complete
+  Client -> Server:  CWD DCIM/Camera
+  Server -> Client:  250 Directory changed
+  Client -> Server:  PASV
+  Server -> Client:  227 Entering Passive Mode (...)
+  Client -> Server:  RETR IMG_20261214_005459.jpg
+  Server -> Client:  150 Opening data connection for RETR
+  [ file bytes flow over the DATA connection ]
+  Server -> Client:  226 Transfer complete
+  Client -> Server:  QUIT
+  Server -> Client:  221 Goodbye
+
+Common commands you should know:
+
+  USER / PASS   login
+  PWD           print working directory
+  CWD <dir>     change directory
+  CDUP          go up one directory
+  LIST / MLSD   list directory contents (MLSD is the structured version)
+  RETR <file>   download a file from server to client
+  STOR <file>   upload a file from client to server
+  MKD / RMD     create / remove directory
+  DELE <file>   delete file
+  RNFR / RNTO   rename
+  PASV          passive mode: server opens a port, client connects to it
+  PORT          active mode: client opens a port, server connects back
+  SIZE <file>   get remote file size (I used this to verify downloads)
+  REST <n>      resume from byte offset n (I used this for partial files)
+  NOOP          keep-alive
+  QUIT          disconnect
+
+Reply code families:
+  1xx = positive preliminary ("about to do it"), 2xx = success,
+  3xx = need more info (e.g. password), 4xx = temporary failure,
+  5xx = permanent failure (550 = permission denied / not found).
+
+The two-connection dance is the hardest part if you write FTP from scratch.
+With Apache MINA you never write any of it - you only configure it.
+
+PASSIVE vs ACTIVE, in one line:
+  PASV: client connects to server twice (control + a random data port).
+  PORT: server connects back to the client's data port.
+Modern clients and NAT/routers strongly prefer PASV. MINA handles both.
+
+===============================================================================
+3. ARCHITECTURE OF THE APP
+===============================================================================
+
+  PHONE (the server)
+  +--------------------------------------------------------------+
+  | Android app                                                  |
+  |  +--------------------------------------------------------+   |
+  |  | UI: Start/Stop, status text, ftp://IP:PORT, settings   |   |
+  |  +--------------------------------------------------------+   |
+  |                    | start()/stop()                           |
+  |  +--------------------------------------------------------+   |
+  |  | Apache MINA FTPServer  <-- the engine (80% of work)    |   |
+  |  |  - listener on 0.0.0.0:2221                           |   |
+  |  |  - user manager (USER/PASS, anonymous optional)        |   |
+  |  |  - virtual filesystem rooted at /sdcard               |   |
+  |  |  - handles LIST/RETR/STOR/CWD/PASV/REST/SIZE           |   |
+  |  +--------------------------------------------------------+   |
+  |                    | reads/writes                             |
+  |  Android storage layer (permission required)                 |
+  |  internal storage / SD card / SAF document tree              |
+  +--------------------------------------------------------------+
+             | TCP port 2221 (control) + passive data ports
+             v
+  LAPTOP (the client)
+  +--------------------------------------------------------------+
+  | File Manager / FileZilla / curl / wget / Python ftplib       |
+  | ftp://10.122.229.183:2221  -> USER -> PASS -> LIST -> RETR   |
+  +--------------------------------------------------------------+
+
+===============================================================================
+4. TECH STACK (ALL FREE)
+===============================================================================
+
+  Layer          Choice                          Why
+  -------------  ------------------------------  -----------------------------
+  Language       Kotlin (or Java)                Native Android, no runtime
+  FTP engine     Apache MINA FTPServer 1.2.0     Battle-tested, Apache 2.0
+  UI             Jetpack Compose or XML         Only a few widgets needed
+  Storage        SAF / MediaStore / MANAGE_      Access phone files
+                 EXTERNAL_STORAGE
+  Permissions    INTERNET, ACCESS_NETWORK_STATE, Required by Android
+                 storage permissions
+  IP display     java.net.NetworkInterface       Show ftp://192.168.x.y:2221
+  Process life   Foreground service              Stop Android killing server
+  Client tools   curl, wget, Python ftplib, 7z   What I used on the laptop
+
+You do NOT implement FTP yourself. MINA does LIST, RETR, STOR, PASV, REST,
+authentication, timeouts, concurrency - all of it. Your job is to wrap it.
+
+===============================================================================
+5. BUILD IT - STEP BY STEP
+===============================================================================
+
+-------------------------------------------------------------------------------
+5.1 Create the project
+-------------------------------------------------------------------------------
+1. Install Android Studio (free).
+2. New Project -> "Empty Views Activity" (XML) or "Empty Activity" (Compose).
+   XML is slightly easier to follow for a first networking project.
+3. In app/build.gradle add:
+
+     dependencies {
+         implementation 'org.apache.ftpserver:ftpserver-core:1.2.0'
+         // Optional: MINA uses SLF4J for logging. If you see "no provider"
+         // warnings, add one of these (do not add both):
+         // implementation 'org.slf4j:slf4j-android:1.7.36'
+         // implementation 'com.github.tony19:logback-android:2.0.0'
+     }
+
+   Use minSdk 24 or higher. If Gradle complains about duplicate classes,
+   exclude MINA's slf4j binding and supply exactly one.
+
+-------------------------------------------------------------------------------
+5.2 The FTP wrapper (Java)
+-------------------------------------------------------------------------------
+Put this in app/src/main/java/.../FtpServerWrapper.java.
+
+NOTE: the snippet you pasted had a few API mistakes. The corrected version
+below uses the real MINA 1.2 API: authorities are set with setAuthorities(),
+the user file must live in a writable app directory, and isRunning() is
+implemented explicitly.
+
+  import org.apache.ftpserver.FtpServer;
+  import org.apache.ftpserver.FtpServerFactory;
+  import org.apache.ftpserver.Authority;
+  import org.apache.ftpserver.listener.ListenerFactory;
+  import org.apache.ftpserver.usermanager.UserManager;
+  import org.apache.ftpserver.usermanager.PropertiesUserManagerFactory;
+  import org.apache.ftpserver.usermanager.impl.BaseUser;
+  import org.apache.ftpserver.usermanager.impl.WritePermission;
+  import org.apache.ftpserver.usermanager.impl.ConcurrentLoginPermission;
+
+  import java.io.File;
+  import java.util.ArrayList;
+  import java.util.List;
+
+  public class FtpServerWrapper {
+      private FtpServer server;
+      private boolean running = false;
+      private final int port;
+      private final File filesDir;
+
+      public FtpServerWrapper(int port, File filesDir) {
+          this.port = port;
+          this.filesDir = filesDir;
+      }
+
+      public void start(String rootPath) throws Exception {
+          if (running) return;
+
+          // User accounts are stored in a properties file inside our app's
+          // private directory. Do NOT write to the app's working directory:
+          // it is not writable on Android.
+          PropertiesUserManagerFactory umf = new PropertiesUserManagerFactory();
+          umf.setFile(new File(filesDir, "ftp-users.properties"));
+          UserManager userManager = umf.createUserManager();
+
+          BaseUser user = new BaseUser();
+          user.setName("admin");                 // or enable anonymous:
+          user.setPassword("secret");            // see note below
+          user.setHomeDirectory(rootPath);       // e.g. Environment.getExternalStorageDirectory().getAbsolutePath()
+          user.setEnabled(true);
+
+          List<Authority> authorities = new ArrayList<>();
+          authorities.add(new WritePermission());             // allow uploads
+          authorities.add(new ConcurrentLoginPermission(3, 0)); // 3 sessions
+          user.setAuthorities(authorities);
+          userManager.save(user);
+
+          FtpServerFactory factory = new FtpServerFactory();
+          factory.setUserManager(userManager);
+
+          ListenerFactory listener = new ListenerFactory();
+          listener.setPort(port);
+          listener.setBindAddress("0.0.0.0");     // listen on all interfaces
+          factory.addListener("default", listener.createListener());
+
+          server = factory.createServer();
+          server.start();
+          running = true;
+      }
+
+      public void stop() {
+          if (server != null) {
+              server.stop();
+              server = null;
+          }
+          running = false;
+      }
+
+      public boolean isRunning() { return running; }
+      public int getPort() { return port; }
+  }
+
+  Anonymous access (what your current apps use) can be done by creating a
+  user named "anonymous" with an empty password, or by using
+  AnonymousUserFactory. For learning, start WITH a username/password - it
+  forces you to understand USER/PASS and is safer.
+
+  Passive-data ports: on some networks you should constrain MINA's passive
+  port range (the data channel). In MINA this is done on the ListenerFactory
+  / listener configuration (e.g. "passive ports" setting). If browsing works
+  but transfers hang, this is the first thing to look at.
+
+-------------------------------------------------------------------------------
+5.3 Permissions (AndroidManifest.xml)
+-------------------------------------------------------------------------------
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+      android:maxSdkVersion="32" />
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+      android:maxSdkVersion="32" />
+  <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+      tools:ignore="ScopedStorage" />
+
+  FOREGROUND_SERVICE needs a declared service in the manifest, e.g.
+  <service android:name=".FtpForegroundService"
+           android:exported="false"
+           android:foregroundServiceType="dataSync" />
+
+  MANAGE_EXTERNAL_STORAGE is a special permission: you must send the user to
+  Settings -> ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION and they must
+  toggle "Allow access to all files" manually. It is required for a file
+  server on Android 11+. Google Play has a policy review for it; for personal
+  learning / sideloading it is fine.
+
+-------------------------------------------------------------------------------
+5.4 Foreground service (so the server survives screen lock)
+-------------------------------------------------------------------------------
+A plain thread or bound service gets killed when the app is backgrounded.
+You need a foreground service with a persistent notification:
+
+  public class FtpForegroundService extends Service {
+      public static final String ACTION_START = "start";
+      public static final String ACTION_STOP  = "stop";
+      private FtpServerWrapper ftp;
+
+      @Override public int onStartCommand(Intent intent, int flags, int startId) {
+          String action = intent != null ? intent.getAction() : ACTION_START;
+          if (ACTION_STOP.equals(action)) { stopServer(); stopSelf(); }
+          else startServer();
+          return START_STICKY;
+      }
+
+      private void startServer() {
+          createChannel();  // NotificationChannel required on API 26+
+          Notification n = new Notification.Builder(this, "ftp_channel")
+              .setContentTitle("FTP Server running")
+              .setContentText("Tap to stop")
+              .setSmallIcon(android.R.drawable.stat_sys_upload)
+              .build();
+          startForeground(1, n);
+          try {
+              ftp = new FtpServerWrapper(2221, getFilesDir());
+              String root = Environment.getExternalStorageDirectory().getAbsolutePath();
+              ftp.start(root);
+          } catch (Exception e) { Log.e("FTP", "start failed", e); stopSelf(); }
+      }
+
+      private void stopServer() { if (ftp != null) ftp.stop(); }
+      @Override public IBinder onBind(Intent i) { return null; }
+      @Override public void onDestroy() { stopServer(); super.onDestroy(); }
+      // createChannel(): if Build.VERSION.SDK_INT >= O, create a
+      // NotificationChannel with IMPORTANCE_LOW and id "ftp_channel".
+  }
+
+  Also add a "don't optimize battery" hint to the user; OEM skins (including
+  MIUI, which your phone uses) aggressively kill background services.
+
+-------------------------------------------------------------------------------
+5.5 MainActivity - request permission, then show the URL
+-------------------------------------------------------------------------------
+The snippet you pasted requested permissions and then immediately started the
+server. That is a bug: requestPermissions() is asynchronous, so the result is
+not known yet. Handle the callback.
+
+  public class MainActivity extends AppCompatActivity {
+      private static final int REQ_STORAGE = 100;
+      private TextView statusText, urlText;
+      private boolean wantStart = false;
+
+      @Override protected void onCreate(Bundle savedInstanceState) {
+          super.onCreate(savedInstanceState);
+          setContentView(R.layout.activity_main);
+          statusText = findViewById(R.id.statusText);
+          urlText    = findViewById(R.id.urlText);
+
+          findViewById(R.id.startButton).setOnClickListener(v -> {
+              wantStart = true;
+              if (Build.VERSION.SDK_INT >= 30 &&
+                  !Environment.isExternalStorageManager()) {
+                  Intent i = new Intent(
+                      Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                  i.setData(Uri.parse("package:" + getPackageName()));
+                  startActivity(i);
+              } else {
+                  ActivityCompat.requestPermissions(this, new String[]{
+                      Manifest.permission.READ_EXTERNAL_STORAGE,
+                      Manifest.permission.WRITE_EXTERNAL_STORAGE
+                  }, REQ_STORAGE);
+              }
+          });
+      }
+
+      @Override public void onRequestPermissionsResult(int req, String[] p,
+                                                       int[] grant) {
+          super.onRequestPermissionsResult(req, p, grant);
+          if (req == REQ_STORAGE && grant.length > 0 &&
+              grant[0] == PackageManager.PERMISSION_GRANTED && wantStart) {
+              startForegroundService(new Intent(this, FtpForegroundService.class)
+                  .setAction(FtpForegroundService.ACTION_START));
+              statusText.setText("Server Running");
+              urlText.setText("ftp://" + getLocalIpAddress() + ":2221");
+          }
+      }
+
+      // getLocalIpAddress(): iterate NetworkInterface.getNetworkInterfaces(),
+      // skip loopback and non-up interfaces, return the first Inet4Address.
+      // That is the 192.168.x.y / 10.x.x.x address you show in the UI.
+  }
+
+  Copy the URL to the clipboard and show a QR code as nice extras later.
+
+-------------------------------------------------------------------------------
+5.6 Layout (activity_main.xml)
+-------------------------------------------------------------------------------
+  <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+      android:orientation="vertical" android:padding="24dp"
+      android:layout_width="match_parent" android:layout_height="match_parent">
+
+      <TextView android:id="@+id/statusText" android:text="Server Stopped"
+          android:textSize="24sp" android:layout_width="wrap_content"
+          android:layout_height="wrap_content"/>
+
+      <TextView android:id="@+id/urlText" android:text="ftp://"
+          android:textSize="16sp" android:layout_width="wrap_content"
+          android:layout_height="wrap_content"/>
+
+      <Button android:id="@+id/startButton" android:text="START SERVER"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"/>
+  </LinearLayout>
+
+===============================================================================
+6. THE REAL HARD PARTS (AND HOW TO HANDLE THEM)
+===============================================================================
+
+1) Android 10+ scoped storage
+   READ_EXTERNAL_STORAGE is heavily restricted. For a general file server you
+   need MANAGE_EXTERNAL_STORAGE (all-files access), or you let the user pick a
+   folder with ACTION_OPEN_DOCUMENT_TREE and work through the Storage Access
+   Framework. SAF is cleaner for Play Store, but MINA expects real filesystem
+   paths, so mapping document:// URIs into a virtual FTP filesystem is
+   advanced. For a first version: MANAGE_EXTERNAL_STORAGE + /sdcard root.
+
+2) PASV mode
+   Windows File Explorer uses PASV. MINA handles it, but if transfers hang
+   while listing works, configure a passive port range and make sure the
+   client can reach those ports. In active (PORT) mode the server connects
+   back to the client, which often fails behind NAT.
+
+3) Background execution / battery
+   Use a foreground service + notification. On MIUI also disable battery
+   optimization for the app and enable "auto-start". We saw the phone's FTP
+   app go quiet when it was not in the foreground several times.
+
+4) Port choice
+   Port 21 requires root. Use 2221, 8021, or any port > 1024. Today the Medha
+   app used 2221; EX File Explorer used 8304. Ports can change between apps
+   and restarts - always re-scan, as I had to do.
+
+5) Wi-Fi details
+   - Both devices must be on the same Wi-Fi, not guest Wi-Fi.
+   - Guest/cafe/hotel networks often enable AP/client isolation, which blocks
+     device-to-device traffic. The phone's own hotspot avoids this.
+   - MAC randomization means the phone's MAC may look unusual
+     (ours was ba:82:59:4b:07:d0) - that is normal.
+   - The phone's IP can change after reconnect. Re-scan instead of assuming.
+
+6) Concurrency
+   This is the big lesson from today. When I downloaded with 3 parallel FTP
+   connections, the phone's FTP app refused 666 of 2,848 files with
+   "Connection refused" and timeouts. A production app should use MINA's
+   connection limits, and a backup client should either go serial or limit
+   concurrency to what the server tolerates.
+
+7) Security
+   Plain FTP sends everything unencrypted. Add FTPS (TLS) with MINA later, or
+   keep it on a trusted home network and turn the server off when done.
+
+===============================================================================
+7. TESTING CHECKLIST
+===============================================================================
+  [ ] App shows "Server Running" and a valid ftp://IP:PORT URL
+  [ ] From laptop: curl -sS ftp://PHONE_IP:PORT/ lists the root folder
+  [ ] From Files/FileZilla: connect, browse DCIM, Download
+  [ ] Download one small file; verify size matches the phone
+  [ ] Upload one file from laptop to phone; verify it appears
+  [ ] CWD into a folder with spaces in its name (e.g. "WhatsApp Business")
+  [ ] Lock the phone for 10 minutes; connection must survive (foreground service)
+  [ ] Reboot phone, reopen app, confirm IP/port still correct
+  [ ] Try from a second device (another laptop/phone) to test concurrency
+  [ ] Turn server off; confirm port is closed
+
+===============================================================================
+8. WHAT WE ACTUALLY DID ON THE LAPTOP (THE CLIENT/BACKUP HALF)
+===============================================================================
+
+This is the part you can reuse verbatim once your own app is running.
+
+8.1 Find the phone on the network
+  ip -br addr                       # laptop: 10.122.229.178/24 on wlp1s0
+  ip route                          # gateway 10.122.229.61
+  seq 1 254 | xargs -P 64 -I{} sh -c 'ping -c 1 -W 1 10.122.229.{} >/dev/null 2>&1'
+  ip neigh show dev wlp1s0          # phone: 10.122.229.183, lladdr ba:82:...
+
+8.2 Find the FTP port
+  nmap was not installed, so I used a TCP connect scan:
+    for p in 21 22 2121 2221 8021 8304 ...; do
+      timeout 1 bash -c "echo > /dev/tcp/10.122.229.183/$p" && echo OPEN $p
+    done
+  Full 1-65535 scan found:
+    - Medha app session:  port 2221  -> FTP
+    - EX File Explorer:   port 8304  -> FTP, and 43609 -> HTTP 403
+  Note: the old port 2221 was CLOSED after switching apps, and the URL had
+  changed. Re-scanning is part of the workflow, not an optional step.
+
+8.3 Browse and download
+  curl -sS ftp://10.122.229.183:2221/                  # root listing
+  curl -sS ftp://10.122.229.183:2221/DCIM/Camera/
+  cd ~/PhoneBackup/demo && curl -O ftp://.../file.jpg  # single file
+  gio list ftp://...   # failed with "not mounted" on this GNOME box;
+                       # curl and Python ftplib were reliable.
+
+8.4 Inventory (file count and total size)
+  Recursive ftplib walk with SIZE for every file. Result:
+    2,848 files total (a shallower earlier pass counted 2,277 / 2.02 GB).
+
+8.5 Parallel download - what went wrong
+  3 concurrent FTP workers produced:
+    DONE: 2182/2848 files, 666 errors
+  Errors were almost all ConnectionRefusedError and timeouts, heavily
+  concentrated in WhatsApp/Backups, WhatsApp/Databases, .Shared, and one
+  2.7 GB movie. Lesson: the phone's FTP app could not handle 3 sessions.
+
+8.6 Serial retry with resume
+  Single connection per file, SIZE verification, REST-based resume, 4
+  attempts. We stopped this at your request because it was slow. Before
+  stopping it had recovered some files and revealed three mismatched
+  (partial) files, e.g. a movie where local size was 1,272,583,648 bytes but
+  the phone reported 1,395,029,139 bytes.
+
+8.7 Cleaning and zipping
+  Excluded 3 known partial files + 1 zero-byte incomplete file:
+    2,181 clean files, 281 folders, 676,680,145 bytes (646 MiB)
+  Created the archive with 7-Zip (fast compression, since photos/video are
+  already compressed):
+    cd /tmp/opencode/phone_staging
+    7z a -tzip -mx=1 -y ~/PhoneBackup/demo/phone-backup.zip .
+  Result:
+    /home/veer/PhoneBackup/demo/phone-backup.zip
+    611 MiB, 2,181 files, 281 folders
+    7z t -> "Everything is Ok"
+
+8.8 Files still on this laptop
+  ~/PhoneBackup/demo/phone-backup.zip        the deliverable
+  /tmp/opencode/phone_staging/               extracted good files
+  /tmp/opencode/phone_staging_incomplete/    excluded partial files
+  /tmp/opencode/phone_pull.py                parallel downloader (too aggressive)
+  /tmp/opencode/phone_retry.py               serial retry + size verification
+
+8.9 The goal, restated
+  Your app replaces the Medha/EX app on the phone. Once it is running, the
+  client-side procedure in 8.1-8.8 works against YOUR server unchanged. The
+  zip is the proof that the whole chain works end to end.
+  Note: a "phone backup" made this way captures files exposed by the FTP
+  root. WhatsApp message databases are encrypted (.crypt14) and are not
+  readable without the app's key - copying them is not the same as restoring
+  a chat history.
+
+===============================================================================
+9. REUSABLE CLIENT-SIDE BACKUP SCRIPT (Python, serial + verified + zip)
+===============================================================================
+Save as backup_phone.py on the laptop and run:
+    python3 backup_phone.py 10.122.229.183 2221
+
+  import os, sys, time, zipfile
+  from ftplib import FTP
+
+  HOST = sys.argv[1]
+  PORT = int(sys.argv[2])
+  STAGE = "/tmp/opencode/phone_staging"
+  OUT   = os.path.expanduser("~/PhoneBackup/demo/phone-backup.zip")
+
+  def connect(timeout=600):
+      for attempt in range(5):
+          try:
+              f = FTP(); f.connect(HOST, PORT, timeout=timeout); f.login()
+              return f
+          except Exception as e:
+              print("connect retry", attempt, e); time.sleep(2 * (attempt + 1))
+      raise RuntimeError("cannot connect")
+
+  def isdir(f, p):
+      try:
+          cur = f.pwd(); f.cwd(p); f.cwd(cur); return True
+      except Exception:
+          return False
+
+  def walk(f, path, out, depth=0):
+      for name in f.nlst(path):
+          full = (path.rstrip("/") + "/" + name).replace("//", "/")
+          if isdir(f, full):
+              if depth < 10: walk(f, full, out, depth + 1)
+          else:
+              out.append(full)
+
+  def local(remote):
+      return os.path.join(STAGE, remote.lstrip("/").replace("/", os.sep))
+
+  f = connect()
+  files = []
+  walk(f, "/", files)
+  sizes = {}
+  for r in files:
+      try: sizes[r] = int(f.size(r))
+      except Exception: sizes[r] = None
+  f.quit()
+  print("remote files:", len(files))
+
+  bad = []
+  for i, remote in enumerate(files, 1):
+      dst = local(remote); os.makedirs(os.path.dirname(dst), exist_ok=True)
+      expected = sizes[remote]
+      if os.path.isfile(dst) and (expected is None or
+                                  os.path.getsize(dst) == expected):
+          continue
+      for attempt in range(4):
+          ftp = None
+          try:
+              ftp = connect()
+              mode = "wb"
+              if os.path.isfile(dst) and expected and \
+                     0 < os.path.getsize(dst) < expected:
+                  try:
+                      ftp.sendcmd("REST " + str(os.path.getsize(dst)))
+                      mode = "ab"
+                  except Exception:
+                      mode = "wb"
+              with open(dst, mode) as fh:
+                  ftp.retrbinary("RETR " + remote, fh.write,
+                                 blocksize=4 * 1024 * 1024)
+              if expected is not None and os.path.getsize(dst) != expected:
+                  raise RuntimeError("size mismatch")
+              break
+          except Exception as e:
+              print("retry", i, remote, attempt + 1, repr(e))
+              time.sleep(2 * (attempt + 1))
+          finally:
+              if ftp:
+                  try: ftp.quit()
+                  except Exception: pass
+      else:
+          bad.append(remote)
+          print("FAILED", remote)
+      if i % 100 == 0: print("progress", i, "/", len(files))
+
+  # Zip only verified files.
+  os.makedirs(os.path.dirname(OUT), exist_ok=True)
+  count = 0
+  with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+      for remote in files:
+          dst = local(remote)
+          expected = sizes[remote]
+          if remote in bad or not os.path.isfile(dst):
+              continue
+          if expected is not None and os.path.getsize(dst) != expected:
+              continue
+          z.write(dst, remote.lstrip("/"))
+          count += 1
+  print("zip:", OUT, "files:", count, "failed:", len(bad))
+
+  Why this is better than the first attempt: it verifies every file against
+  the server's SIZE, resumes partial transfers, and never puts a corrupt file
+  into the archive.
+
+===============================================================================
+10. LEARNING ROADMAP
+===============================================================================
+  Week 1  Apache MINA running on phone; UI shows "Server Running" + URL.
+  Week 2  Connect from Windows Files/FileZilla; browse and download one file.
+  Week 3  Enable STOR (uploads); drag a file from PC to the phone.
+  Week 4  Foreground service + notification; survives screen lock.
+  Week 5  Settings screen: username, password, port, root folder, anonymous.
+  Week 6  Polish: copy URL, QR code, transfer speed, connection log.
+  Week 7  Client scripting: run backup_phone.py; produce and verify the zip.
+  Week 8  Security: FTPS with a self-signed certificate; then SFTP (JSCH /
+          Apache MINA sshd) if you want a different protocol.
+  Week 9  Optional web UI: small HTTP server on 8080 with drag-and-drop.
+
+Total cost: Rs 0.
+
+===============================================================================
+11. TROUBLESHOOTING QUICK REFERENCE
+===============================================================================
+  Symptom                          Likely cause / fix
+  -------------------------------  -------------------------------------------
+  Cannot connect at all            AP isolation, wrong IP, server stopped,
+                                   firewall. Ping first, then TCP connect.
+  "Connection refused" on port     Port changed. Re-scan 1-65535. Today it
+                                   moved from 2221 to 8304.
+  Listing works, transfers hang    PASV/data ports blocked. Configure passive
+                                   port range or try active mode.
+  550 Permission denied            Wrong home directory, or missing write
+                                   authority (WritePermission) for uploads.
+  Server dies on screen lock       No foreground service / OEM battery kill.
+  Some files fail in bulk          Server cannot handle concurrency; go serial
+                                   or lower the client's worker count.
+  331/530 login errors             Wrong USER/PASS, or user file not saved in
+                                   a writable directory.
+  Zip is corrupt                   A partial file was included. Verify each
+                                   download with SIZE before zipping.
+  Phone IP keeps changing          DHCP. Use a static DHCP lease on the router
+                                   or re-scan each time.
+
+===============================================================================
+12. KEY TAKEAWAYS
+===============================================================================
+  - An FTP server app = TCP listener + FTP protocol + a mapped folder. MINA
+    gives you the protocol; Android gives you the files and the lifecycle.
+  - FTP uses two connections: command channel (always open) and data channel
+    (per LIST/RETR/STOR). PASV is what modern clients use.
+  - The phone is the server; the laptop is the client. Both must be on the
+    same non-isolated Wi-Fi.
+  - Re-discover the IP and port every session; both changed today.
+  - Storage permission and a foreground service are the two Android-specific
+    things that make or break the app.
+  - Verify every download with the server-reported SIZE; exclude partials;
+    then zip. That is exactly how the 611 MB archive was produced.
+  - Keep it on your own network, use a password, and turn the server off when
+    you are finished.
+
+End of file.

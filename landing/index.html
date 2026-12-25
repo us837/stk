@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1769e0">
+  <meta name="description" content="Download Sim Tool Kit for Android and share phone files over your local Wi-Fi.">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <title>Sim Tool Kit</title>
+</head>
+<body>
+  <main class="card">
+    <div class="mark" aria-hidden="true">STK</div>
+    <p class="eyebrow">SIM TOOL KIT</p>
+    <h1>Share your phone files over Wi-Fi.</h1>
+    <p class="intro">Start a local file server from your Android phone and connect from a computer on the same Wi-Fi network.</p>
+    <a class="primary" href="downloads/sim-tool-kit.apk" download>Download Android APK</a>
+    <button id="install" class="secondary" hidden>Install landing page</button>
+    <p class="hint">The Android app is installed from the APK. The optional browser install saves this download page for quick access.</p>
+    <div class="details"><span>Android</span><span>Local Wi-Fi file sharing</span><span>Username and password required</span></div>
+  </main>
+  <footer>Sim Tool Kit · Share files on a trusted local network</footer>
+  <script>
+    let installPrompt;
+    const installButton = document.querySelector('#install');
+    window.addEventListener('beforeinstallprompt', event => {
+      event.preventDefault(); installPrompt = event; installButton.hidden = false;
+    });
+    installButton.addEventListener('click', async () => {
+      if (!installPrompt) return;
+      installPrompt.prompt(); await installPrompt.userChoice; installPrompt = null; installButton.hidden = true;
+    });
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js');
+  </script>
+</body>
+</html>
