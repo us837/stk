@@ -25,4 +25,6 @@ FTP is unencrypted, including its credentials and transferred data. Use this onl
 
 ## Landing page
 
-Serve `landing/` over HTTPS to enable the optional install prompt for the page itself. The Android application is provided by the APK link; a PWA install does not install the native FTP server. The APK link remains a placeholder until a built APK is added at the path above.
+The `stage` branch automatically publishes `landing/` to GitHub Pages through `.github/workflows/pages.yml`. In the repository, open **Settings → Pages** and set **Build and deployment → Source** to **GitHub Actions**. The site URL will be `https://us837.github.io/stk/` after the first workflow succeeds.
+
+The APK button downloads the asset named `sim-tool-kit.apk` from the latest GitHub Release. Create a signed release APK and attach it to a published release with that exact filename. The local debug APK is ignored by Git and should only be used for testing. A PWA install saves the landing page; it does not install the native FTP server.
